@@ -14,7 +14,7 @@ Sentinel Ledger demonstrates how to evolve a naive fund-transfer implementation 
 | **Bidirectional Deadlocks** | Circular wait (`40P01`) when Account A and Account B transfer to each other simultaneously. | **Canonical Deterministic Lock Ordering** (`ORDER BY id ASC FOR UPDATE`) to enforce a global lock acquisition hierarchy. |
 | **Accounting Integrity** | Mutable balance updates leave no audit trail and risk silent state corruption. | **Immutable Double-Entry Bookkeeping** (`DEBIT` + `CREDIT` pairs) enforcing a strict zero-sum invariant ($\sum \text{DEBIT} - \sum \text{CREDIT} = 0$) alongside materialized balances. |
 | **Precision Loss** | IEEE 754 floating-point errors (`0.1 + 0.2 !== 0.3`) corrupting monetary calculations. | **Integer Minor-Unit Arithmetic** storing all balances and ledger entries as `BIGINT` cents. |
-| **Network Retries & Double-Clicks** | Client timeouts or duplicate submissions charging the sender multiple times. | **Two-Layer Distributed Idempotency** using atomic Redis `SET ... NX EX` state locks backed by a PostgreSQL `UNIQUE` constraint. |
+| **Network Retries & Double-Clicks** | Client timeouts or duplicate submissions charging the sender multiple times. | **Two-Layer Distributed Idempotency** using a short-lived Redis claim (`SET ... NX EX`) backed by a PostgreSQL `UNIQUE` constraint. The client's key is saved in the same database transaction as the transfer, so a retry cannot charge twice even if Redis loses it. |
 
 ---
 
@@ -32,7 +32,7 @@ POST /api/v1/transfers (Header: Idempotency-Key: <uuid>)
                                  ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │ 2. Distributed Idempotency Gate (Redis)                         │
-│    • SET idempotency:transfer:<key> "IN_PROGRESS" EX 86400 NX   │
+│    • SET idempotency:transfer:<key> "IN_PROGRESS" EX 30 NX      │
 │    ├── Already COMPLETED ──► Return cached 200 OK replay (<5ms) │
 │    ├── Already IN_PROGRESS ─► Reject with 409 Conflict          │
 │    └── New Key ────────────► Proceed to PostgreSQL Transaction  │
@@ -42,10 +42,11 @@ POST /api/v1/transfers (Header: Idempotency-Key: <uuid>)
 ┌─────────────────────────────────────────────────────────────────┐
 │ 3. ACID Double-Entry Execution Engine (PostgreSQL)              │
 │    • BEGIN                                                      │
+│    • INSERT INTO transactions (idempotency_key, status, amount) │
+│      ON CONFLICT DO NOTHING ──► Key exists? Return its result   │
 │    • SELECT id, balance FROM accounts                           │
 │      WHERE id IN ($1, $2) ORDER BY id ASC FOR UPDATE            │
 │    • Verify sufficient funds (BIGINT comparison)                │
-│    • INSERT INTO transactions (idempotency_key, status, amount) │
 │    • INSERT INTO ledger_entries (DEBIT & CREDIT pair)           │
 │    • UPDATE accounts SET balance = ... (Materialized Balances)  │
 │    • COMMIT                                                     │
@@ -76,7 +77,7 @@ sentinel-ledger/
 │   ├── domain/
 │   │   └── errors.ts                 # Typed domain exceptions (InsufficientFunds, AccountNotFound)
 │   ├── services/
-│   │   ├── vulnerable/               # Reference exploit demos (Race conditions & Deadlocks)
+│   │   ├── vulnerabilities/          # Reference exploit demos (Race conditions & Deadlocks)
 │   │   └── productions/            # Production-hardened transfer & idempotency services
 │   │       ├── ledgerTransfer.ts     # Deterministic locking + Double-entry ledger engine
 │   │       └── idempotentTransfer.ts # Redis atomic lock + result caching wrapper
@@ -87,6 +88,7 @@ sentinel-ledger/
 └── tests/
     ├── deadlock.test.ts              # Bidirectional concurrency & 40P01 deadlock verification
     ├── ledgerInvariant.test.ts       # Zero-sum double-entry & balance reconciliation audit
+    ├── retrySafety.test.ts           # Retries after Redis loss, failed caching and failed commits
     ├── idempotency.test.ts           # Retry replay & concurrent double-click storm tests
     └── apiStress.test.ts             # End-to-end HTTP stress benchmark
 ```
