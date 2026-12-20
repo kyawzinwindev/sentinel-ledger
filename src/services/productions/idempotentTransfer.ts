@@ -1,5 +1,10 @@
 import { redis } from "../../config/redis.js";
-import { executeLedgerTransfer, LedgerTransferInput, TransferResult } from "./ledgerTransfer.js";
+import { executeLedgerTransfer, LedgerTransferInput, LedgerTransferResult, TransferResult } from "./ledgerTransfer.js";
+
+//short, so a crashed request does not block retries for long. If it expires while a transfer is
+//still running, the unique key in PostgreSQL still prevents a second charge
+const CLAIM_TTL_SECONDS = 30;
+const RESULT_TTL_SECONDS = 86400; //24hours
 
 export class DuplicateRequestInProgressError extends Error {
     constructor(key: string){
@@ -25,7 +30,6 @@ export async function executeIdempotentTransfer(
     input: IdempotentTransferInput
 ): Promise<{result: TransferResult; isCachedReplay: boolean}> {
     const redisKey = `idempotency:transfer:${input.idempotencyKey}`;
-    const TTL_SECONDS = 86400; //24hours
 
     const initialRecord: CachedIdempotencyRecord = { status: 'IN_PROGRESS'};
 
@@ -34,7 +38,7 @@ export async function executeIdempotentTransfer(
         redisKey,
         JSON.stringify(initialRecord),
         'EX',
-        TTL_SECONDS,
+        CLAIM_TTL_SECONDS,
         'NX'
     )
 
@@ -61,32 +65,39 @@ export async function executeIdempotentTransfer(
         }
     }
 
-    //if key or request is new, do the postgreSql ledger transfer
+    //if key or request is new to redis, do the postgreSql ledger transfer
+    let transfer: LedgerTransferResult;
     try {
-        const transferResult = await executeLedgerTransfer(input);
+        transfer = await executeLedgerTransfer(input);
+    } catch (error) {
+        //release the claim so the client can retry. If this fails, the claim expires on its own
+        await redis.del(redisKey).catch((redisError) => {
+            console.error('Could not release idempotency key:', redisError);
+        });
+        throw error;
+    }
 
-        const completedRecord: CachedIdempotencyRecord = {
-            status: 'COMPLETED',
-            response: {
-                transactionId: transferResult.transactionId,
-                sourceBalance: transferResult.sourceBalance.toString(),
-                targetBalance: transferResult.targetBalance.toString()
-            }
+    const { isReplay, ...result } = transfer;
+    const completedRecord: CachedIdempotencyRecord = {
+        status: 'COMPLETED',
+        response: {
+            transactionId: result.transactionId,
+            sourceBalance: result.sourceBalance.toString(),
+            targetBalance: result.targetBalance.toString()
         }
+    }
 
+    //the money has already moved, so a caching failure must not be reported as a failed transfer
+    try {
         await redis.set(
             redisKey,
             JSON.stringify(completedRecord),
             'EX',
-            TTL_SECONDS
+            RESULT_TTL_SECONDS
         )
-
-        return {
-            result: transferResult,
-            isCachedReplay: false,
-        }
-    } catch (error) {
-        await redis.del(redisKey);
-        throw error;
+    } catch (redisError) {
+        console.error('Could not cache transfer result:', redisError);
     }
+
+    return { result, isCachedReplay: isReplay };
 }

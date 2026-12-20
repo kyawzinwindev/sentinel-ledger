@@ -28,3 +28,5 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
 CREATE INDEX IF NOT EXISTS idx_ledger_entries_account_id ON ledger_entries(account_id);
 CREATE INDEX IF NOT EXISTS idx_ledger_entries_transaction_id ON ledger_entries(transaction_id);
 
+-- The account balance right after each entry, so a retried transfer can return its original result.
+ALTER TABLE ledger_entries ADD COLUMN IF NOT EXISTS balance_after BIGINT;
